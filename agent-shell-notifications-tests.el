@@ -29,6 +29,10 @@
   (defun agent-shell-viewport-reply (&rest _args) nil)
   (provide 'agent-shell-viewport))
 
+;; Provider-switch tests do not invoke the optional overlay implementation.
+(unless (featurep 'knockknock)
+  (provide 'knockknock))
+
 ;; Prevent loading the real libnotify provider (requires D-Bus).
 ;; Also pre-set send/close functions so the load-time set-provider call passes validation.
 (setq agent-shell-notifications-provider nil)
@@ -759,6 +763,13 @@
     (unwind-protect
         (progn
           (agent-shell-notifications-set-provider
+           'agent-shell-notifications-terminal-notifier)
+          (should (eq agent-shell-notifications-send-function
+                      #'agent-shell-notifications--send-terminal-notifier))
+          (should (eq agent-shell-notifications-close-function
+                      #'agent-shell-notifications--close-terminal-notifier))
+
+          (agent-shell-notifications-set-provider
            'agent-shell-notifications-osascript)
           (should (eq agent-shell-notifications-send-function
                       #'agent-shell-notifications--send-osascript))
@@ -779,13 +790,145 @@
           (should (eq agent-shell-notifications-send-function
                       #'agent-shell-notifications--send-libnotify))
           (should (eq agent-shell-notifications-close-function
-                      #'agent-shell-notifications--close-libnotify)))
+                      #'agent-shell-notifications--close-libnotify))
+
+          ;; Switching back to a cached provider reapplies its setup.
+          (agent-shell-notifications-set-provider
+           'agent-shell-notifications-terminal-notifier)
+          (should (eq agent-shell-notifications-send-function
+                      #'agent-shell-notifications--send-terminal-notifier))
+          (should (eq agent-shell-notifications-transform-function #'identity))
+          (should (eq agent-shell-notifications-transform-timeout-function #'identity)))
       (setq agent-shell-notifications-provider original-provider)
       (setq agent-shell-notifications-transform-timeout-function
             original-transform-timeout-function)
       (setq agent-shell-notifications-transform-function original-transform-function)
       (setq agent-shell-notifications-send-function original-send-function)
       (setq agent-shell-notifications-close-function original-close-function))))
+
+(ert-deftest asn-test-set-provider/closes-notifications-with-old-provider ()
+  "Close existing IDs with their owning backend before switching providers."
+  (require 'notifications)
+  (require 'agent-shell-notifications-terminal-notifier)
+  (asn-test--with-shell-buffer
+    (let ((agent-shell-notifications-provider nil)
+          process-calls notify-plist closed-ids)
+      (cl-letf (((symbol-function 'executable-find) (lambda (_) "/test/notifier"))
+                ((symbol-function 'call-process)
+                 (lambda (_program _infile _destination _display &rest args)
+                   (push args process-calls)
+                   0))
+                ((symbol-function 'notifications-notify)
+                 (lambda (&rest plist) (setq notify-plist plist) 23))
+                ((symbol-function 'notifications-close-notification)
+                 (lambda (id) (push id closed-ids))))
+        (agent-shell-notifications-set-provider 'agent-shell-notifications-terminal-notifier)
+        (agent-shell-notifications--on-permission-request (asn-test--make-permission-event))
+        (let ((old-id (cdr (assoc "req-1"
+                                 (map-elt agent-shell-notifications--notification-ids
+                                          (current-buffer))))))
+          (should (stringp old-id))
+          (agent-shell-notifications-set-provider 'agent-shell-notifications-libnotify)
+          (should (member (list "-remove" old-id) process-calls))
+          (should-not agent-shell-notifications--notification-ids)
+          (agent-shell-notifications--on-permission-request (asn-test--make-permission-event))
+          (should-not (plist-get notify-plist :replaces-id))
+          (agent-shell-notifications-set-provider 'agent-shell-notifications-terminal-notifier)
+          (should (equal closed-ids '(23)))
+          (should-not agent-shell-notifications--notification-ids)
+          (agent-shell-notifications--on-permission-request (asn-test--make-permission-event))
+          (should-not (equal old-id
+                             (cdr (assoc "req-1"
+                                         (map-elt agent-shell-notifications--notification-ids
+                                                  (current-buffer)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Tests: terminal-notifier
+;; ---------------------------------------------------------------------------
+
+(ert-deftest asn-test-terminal-notifier/arguments-and-click-behavior ()
+  "Pass content literally, replace by group ID, and only activate Emacs."
+  (require 'agent-shell-notifications-terminal-notifier)
+  (let ((agent-shell-notifications-terminal-notifier-command "/test/notifier")
+        (agent-shell-notifications-terminal-notifier-activate "org.gnu.Emacs")
+        (body "A \"quote\", `command`, $(command), and\na newline")
+        calls)
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (command) (should (equal command "/test/notifier")) command))
+              ((symbol-function 'call-process)
+               (lambda (program _infile _destination _display &rest args)
+                 (should (equal program "/test/notifier"))
+                 (push args calls)
+                 0)))
+      (should (equal "existing-group"
+                     (agent-shell-notifications--send-terminal-notifier
+                      (list :title "Session" :body body :replaces-id "existing-group"
+                            :timeout 5 :on-action (lambda (&rest _) (ert-fail "No callback"))))))
+      (should (equal (car calls)
+                     (list "-title" "Session" "-message" body "-group" "existing-group"
+                           "-activate" "org.gnu.Emacs")))
+      (let ((agent-shell-notifications-terminal-notifier-activate nil))
+        (agent-shell-notifications--send-terminal-notifier
+         '(:title "Session" :replaces-id "existing-group")))
+      (should (equal (car calls)
+                     '("-title" "Session" "-message" "" "-group" "existing-group"))))))
+
+(ert-deftest asn-test-terminal-notifier/replacement-and-request-isolation ()
+  "Replace only the matching request, including across buffer renames."
+  (require 'agent-shell-notifications-terminal-notifier)
+  (asn-test--with-shell-buffer
+    (agent-shell-notifications-terminal-notifier-setup)
+    (let ((buf-a (current-buffer))
+          (buf-b (generate-new-buffer " *terminal-notifier-b*"))
+          (agent-shell-notifications--terminal-notifier-counter 0)
+          calls)
+      (unwind-protect
+          (cl-letf (((symbol-function 'executable-find) (lambda (_) "/test/notifier"))
+                    ((symbol-function 'call-process)
+                     (lambda (_program _infile _destination _display &rest args)
+                       (push args calls)
+                       0)))
+            (agent-shell-notifications--on-permission-request
+             (asn-test--make-permission-event "same-request"))
+            (let ((id-a (cdr (assoc "same-request"
+                                   (map-elt agent-shell-notifications--notification-ids buf-a)))))
+              (with-current-buffer buf-b
+                (agent-shell-notifications--on-permission-request
+                 (asn-test--make-permission-event "same-request")))
+              (agent-shell-notifications--on-permission-request
+               (asn-test--make-permission-event "other-request"))
+              (rename-buffer " *terminal-notifier-renamed*" t)
+              (agent-shell-notifications--on-permission-request
+               (asn-test--make-permission-event "same-request"))
+              (should (equal id-a (cadr (member "-group" (car calls)))))
+              (should (= agent-shell-notifications--terminal-notifier-counter 3))
+              (should (= (length (map-elt agent-shell-notifications--notification-ids buf-a)) 2))
+              (should-not (equal id-a
+                                 (cdr (assoc "same-request"
+                                             (map-elt agent-shell-notifications--notification-ids buf-b)))))
+              (agent-shell-notifications--on-permission-response
+               (asn-test--make-permission-response-event "same-request"))
+              (should (equal (car calls) (list "-remove" id-a)))
+              (should (assoc "other-request"
+                             (map-elt agent-shell-notifications--notification-ids buf-a)))
+              (should (assoc "same-request"
+                             (map-elt agent-shell-notifications--notification-ids buf-b)))))
+        (kill-buffer buf-b)))))
+
+(ert-deftest asn-test-terminal-notifier/reports-command-failures ()
+  "Report missing executables and preserve failure output without returning an ID."
+  (require 'agent-shell-notifications-terminal-notifier)
+  (cl-letf (((symbol-function 'executable-find) (lambda (_) nil)))
+    (should-error (agent-shell-notifications--send-terminal-notifier '(:title "Session"))))
+  (cl-letf (((symbol-function 'executable-find) (lambda (_) "/test/notifier"))
+            ((symbol-function 'call-process)
+             (lambda (&rest _)
+               (insert "Notifications are not authorized")
+               3)))
+    (let ((err (should-error
+                (agent-shell-notifications--send-terminal-notifier '(:title "Session")))))
+      (should (string-match-p "Notifications are not authorized" (error-message-string err))))
+    (should-error (agent-shell-notifications--close-terminal-notifier "group"))))
 
 (provide 'agent-shell-notifications-tests)
 

@@ -51,6 +51,7 @@ Plain `setq' only changes the variable; call
 `agent-shell-notifications-set-provider' to switch providers explicitly."
   :type '(choice (const :tag "libnotify (notifications.el)" agent-shell-notifications-libnotify)
                  (const :tag "osascript (macOS)" agent-shell-notifications-osascript)
+                 (const :tag "terminal-notifier (macOS)" agent-shell-notifications-terminal-notifier)
                  (const :tag "knockknock (optional dependency)" agent-shell-notifications-knockknock)
                  (const :tag "None (configure manually)" nil)
                  (symbol :tag "Custom provider"))
@@ -404,12 +405,15 @@ message and falls back to 0."
           (cons (cons key id)
                 (assoc-delete-all key buffer-ids)))))
 
-(defun agent-shell-notifications--make-notification-plist (type shell-buffer event)
+(defun agent-shell-notifications--make-notification-plist (type shell-buffer event &optional key)
   "Build the full notification plist for TYPE on SHELL-BUFFER with EVENT.
 Merges the content from `agent-shell-notifications-format-function' with
-meta properties: :app-icon, :timeout, :actions, and :on-action."
+meta properties: :app-icon, :timeout, :actions, and :on-action.
+When KEY already has a notification in SHELL-BUFFER, include :replaces-id."
   (append (funcall agent-shell-notifications-format-function type event)
           (list :app-icon (agent-shell-notifications--icon-file shell-buffer)
+                :replaces-id (cdr (assoc key (map-elt agent-shell-notifications--notification-ids
+                                                    shell-buffer)))
                 :timeout (funcall agent-shell-notifications-transform-timeout-function
                                  (agent-shell-notifications--resolve-timeout
                                   agent-shell-notifications-timeout type event))
@@ -424,7 +428,7 @@ meta properties: :app-icon, :timeout, :actions, and :on-action."
                      (funcall agent-shell-notifications-send-function
                               (funcall agent-shell-notifications-transform-function
                                        (agent-shell-notifications--make-notification-plist
-                                        type shell-buffer event))))))
+                                        type shell-buffer event key))))))
       (agent-shell-notifications--add-notification-id shell-buffer key id))))
 
 (defun agent-shell-notifications--close-notification (shell-buffer key)
@@ -647,6 +651,9 @@ must set `agent-shell-notifications-send-function' and
 skips loading and validation (the functions must be set manually).
 Interactively, reads a provider symbol from the minibuffer."
   (interactive "SProvider symbol: ")
+  ;; Notification IDs belong to the backend that created them.
+  (dolist (buffer (map-keys agent-shell-notifications--notification-ids))
+    (agent-shell-notifications--close-all-notifications buffer))
   (setq agent-shell-notifications-provider provider)
   (when provider
     (agent-shell-notifications--reset-provider-functions)

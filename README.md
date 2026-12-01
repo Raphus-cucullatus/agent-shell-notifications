@@ -85,6 +85,39 @@ You can also change the provider after the package has loaded:
 (agent-shell-notifications-set-provider 'agent-shell-notifications-osascript)
 ```
 
+### terminal-notifier (macOS)
+
+Uses [terminal-notifier](https://github.com/julienXX/terminal-notifier).
+Install it with `brew install terminal-notifier`, then enable the provider:
+
+```elisp
+(use-package agent-shell-notifications
+  :hook (agent-shell-mode . agent-shell-notifications-mode)
+  :custom
+  (agent-shell-notifications-provider
+   'agent-shell-notifications-terminal-notifier))
+```
+
+If GUI Emacs cannot find the command, set
+`agent-shell-notifications-terminal-notifier-command` to its absolute path
+(for example, `/opt/homebrew/bin/terminal-notifier`).
+
+Clicking a notification activates Emacs without selecting a shell buffer.
+The target bundle identifier defaults to `org.gnu.Emacs`; customize
+`agent-shell-notifications-terminal-notifier-activate` for another Emacs build,
+or set it to nil for the default macOS click behavior.
+
+Repeated notifications for the same event replace the previous notification.
+Concurrent permission requests and shell buffers have separate group IDs.
+The usual reply, permission-response, and buffer cleanup hooks dismiss them.
+The existing visibility, idle-delay, and cancellation settings still apply.
+
+This backend uses `:title`, `:body`, and `:replaces-id`.  It ignores `:app-icon`,
+`:timeout`, `:actions`, and `:on-action`: macOS controls notification appearance
+and display duration, and clicks only activate the application.  In particular,
+terminal-notifier 3.x does not support overriding the sender identity or icon.
+Allow notifications for terminal-notifier in macOS settings when first prompted.
+
 ### knockknock (experimental)
 
 Displays notifications as an in-Emacs overlay using the
@@ -184,6 +217,8 @@ A backend is an Elisp file that defines a setup function and provides a feature:
 
 The setup function is called again when switching back to a provider that has
 already been loaded.
+Existing notifications are closed with their current provider before switching,
+so backend-specific IDs are not passed to the newly selected provider.
 
 **`agent-shell-notifications-send-function`** — called with a notification plist, should
 display the notification and return an ID (or `nil` if your backend has no concept of IDs).
@@ -208,6 +243,7 @@ backend. Defaults to `identity`.
 |---|---|---|
 | `:title` | string | Notification title |
 | `:body` | string or nil | Notification body text |
+| `:replaces-id` | backend-specific ID or nil | Previous notification for the same event key in this shell buffer |
 | `:app-icon` | string or nil | Path to icon file |
 | `:timeout` | number | Display duration in seconds (`0` = never expire, `-1` = backend default) |
 | `:actions` | list | Action labels, e.g. `'("default" "Switch to shell")` |
