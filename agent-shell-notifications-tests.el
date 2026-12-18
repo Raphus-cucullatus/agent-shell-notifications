@@ -128,6 +128,29 @@
      (setq agent-shell-notifications-shell-visible-function (lambda (_) t))
      ,@body))
 
+(defmacro asn-test--terminal-notifier-process-stub (calls &optional program status exit-code stderr)
+  "Return a `make-process' stub for terminal-notifier tests.
+Record each process command's arguments in variable CALLS, optionally
+check PROGRAM, insert STDERR into the process stderr buffer, and run
+the sentinel as if the process finished with STATUS and EXIT-CODE."
+  (declare (indent 1))
+  `(lambda (&rest plist)
+     (let ((command (plist-get plist :command)))
+       (when ,program
+         (should (equal (car command) ,program)))
+       (push (cdr command) ,calls)
+       (when ,stderr
+         (with-current-buffer (plist-get plist :stderr)
+           (insert ,stderr)))
+       (let ((sentinel (plist-get plist :sentinel)))
+         (when sentinel
+           (cl-letf (((symbol-function 'process-status)
+                      (lambda (_process) (or ,status 'exit)))
+                     ((symbol-function 'process-exit-status)
+                      (lambda (_process) (or ,exit-code 0))))
+             (funcall sentinel nil "finished\n"))))
+       nil)))
+
 ;; ---------------------------------------------------------------------------
 ;; Tests: should-notify-p
 ;; ---------------------------------------------------------------------------
@@ -814,10 +837,8 @@
     (let ((agent-shell-notifications-provider nil)
           process-calls notify-plist closed-ids)
       (cl-letf (((symbol-function 'executable-find) (lambda (_) "/test/notifier"))
-                ((symbol-function 'call-process)
-                 (lambda (_program _infile _destination _display &rest args)
-                   (push args process-calls)
-                   0))
+                ((symbol-function 'make-process)
+                 (asn-test--terminal-notifier-process-stub process-calls))
                 ((symbol-function 'notifications-notify)
                  (lambda (&rest plist) (setq notify-plist plist) 23))
                 ((symbol-function 'notifications-close-notification)
@@ -855,11 +876,9 @@
         calls)
     (cl-letf (((symbol-function 'executable-find)
                (lambda (command) (should (equal command "/test/notifier")) command))
-              ((symbol-function 'call-process)
-               (lambda (program _infile _destination _display &rest args)
-                 (should (equal program "/test/notifier"))
-                 (push args calls)
-                 0)))
+              ((symbol-function 'make-process)
+               (asn-test--terminal-notifier-process-stub
+                calls "/test/notifier")))
       (should (equal "existing-group"
                      (agent-shell-notifications--send-terminal-notifier
                       (list :title "Session" :body body :replaces-id "existing-group"
@@ -884,10 +903,8 @@
           calls)
       (unwind-protect
           (cl-letf (((symbol-function 'executable-find) (lambda (_) "/test/notifier"))
-                    ((symbol-function 'call-process)
-                     (lambda (_program _infile _destination _display &rest args)
-                       (push args calls)
-                       0)))
+                    ((symbol-function 'make-process)
+                     (asn-test--terminal-notifier-process-stub calls)))
             (agent-shell-notifications--on-permission-request
              (asn-test--make-permission-event "same-request"))
             (let ((id-a (cdr (assoc "same-request"
@@ -916,19 +933,26 @@
         (kill-buffer buf-b)))))
 
 (ert-deftest asn-test-terminal-notifier/reports-command-failures ()
-  "Report missing executables and preserve failure output without returning an ID."
+  "Report missing executables synchronously and process failures asynchronously."
   (require 'agent-shell-notifications-terminal-notifier)
   (cl-letf (((symbol-function 'executable-find) (lambda (_) nil)))
     (should-error (agent-shell-notifications--send-terminal-notifier '(:title "Session"))))
-  (cl-letf (((symbol-function 'executable-find) (lambda (_) "/test/notifier"))
-            ((symbol-function 'call-process)
-             (lambda (&rest _)
-               (insert "Notifications are not authorized")
-               3)))
-    (let ((err (should-error
-                (agent-shell-notifications--send-terminal-notifier '(:title "Session")))))
-      (should (string-match-p "Notifications are not authorized" (error-message-string err))))
-    (should-error (agent-shell-notifications--close-terminal-notifier "group"))))
+  (let (messages calls)
+    (cl-letf (((symbol-function 'executable-find) (lambda (_) "/test/notifier"))
+              ((symbol-function 'make-process)
+               (asn-test--terminal-notifier-process-stub
+                calls "/test/notifier" 'exit 3 "Notifications are not authorized"))
+              ((symbol-function 'message)
+               (lambda (format-string &rest args)
+                 (push (apply #'format format-string args) messages))))
+      (should (equal "existing-group"
+                     (agent-shell-notifications--send-terminal-notifier
+                      '(:title "Session" :replaces-id "existing-group"))))
+      (should (string-match-p "Notifications are not authorized" (car messages)))
+      (should (string-match-p "failed (3)" (car messages)))
+      (agent-shell-notifications--close-terminal-notifier "group")
+      (should (equal (car calls) '("-remove" "group")))
+      (should (string-match-p "Notifications are not authorized" (car messages))))))
 
 (provide 'agent-shell-notifications-tests)
 

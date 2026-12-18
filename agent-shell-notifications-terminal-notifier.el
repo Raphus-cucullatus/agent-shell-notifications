@@ -34,17 +34,44 @@ Set to nil to leave the click behavior to macOS."
   "Counter for unique notification group IDs in this Emacs process.")
 
 (defun agent-shell-notifications--call-terminal-notifier (&rest args)
-  "Run terminal-notifier with ARGS, signaling an error on failure."
+  "Start terminal-notifier with ARGS asynchronously.
+Signal an error when the executable cannot be found.  Report process
+failures as messages when the process exits, without blocking Emacs."
   (let ((program
          (executable-find agent-shell-notifications-terminal-notifier-command)))
     (unless program
       (error "Cannot find terminal-notifier: %s"
              agent-shell-notifications-terminal-notifier-command))
-    (with-temp-buffer
-      (let ((status (apply #'call-process program nil '(t t) nil args)))
-        (unless (equal status 0)
-          (error "terminal-notifier failed (%s): %s"
-                 status (string-trim (buffer-string))))))))
+    (let ((stderr-buffer (generate-new-buffer " *terminal-notifier-stderr*")))
+      (condition-case err
+          (make-process
+           :name "terminal-notifier"
+           :command (cons program args)
+           :connection-type 'pipe
+           :buffer nil
+           :stderr stderr-buffer
+           :noquery t
+           :sentinel
+           (lambda (process _event)
+             (let ((status (process-status process)))
+               (when (memq status '(exit signal))
+                 (let ((output (if (buffer-live-p stderr-buffer)
+                                   (with-current-buffer stderr-buffer
+                                     (string-trim (buffer-string)))
+                                 "")))
+                   (when (buffer-live-p stderr-buffer)
+                     (kill-buffer stderr-buffer))
+                   (unless (and (eq status 'exit)
+                                (zerop (process-exit-status process)))
+                     (message "terminal-notifier failed (%s): %s"
+                              (if (eq status 'exit)
+                                  (process-exit-status process)
+                                status)
+                              output)))))))
+        (error
+         (when (buffer-live-p stderr-buffer)
+           (kill-buffer stderr-buffer))
+         (signal (car err) (cdr err)))))))
 
 (defun agent-shell-notifications--send-terminal-notifier (plist)
   "Send notification PLIST and return its terminal-notifier group ID.
